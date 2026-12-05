@@ -1,0 +1,445 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+      - name: Create project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'DLSBOTEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.dlsbot"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.dlsbot"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+          }
+          DLSBOTEOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'DLSBOTEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="false"
+                  android:label="DLS Bot"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".BotService"
+                      android:exported="false"
+                      android:label="DLS Bot"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          DLSBOTEOF
+          mkdir -p app/src/main/java/com/example/dlsbot
+          cat > app/src/main/java/com/example/dlsbot/BotService.kt <<'DLSBOTEOF'
+          package com.example.dlsbot
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.accessibilityservice.GestureDescription.StrokeDescription
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.Button
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.random.Random
+
+          /**
+           * অন্ধ (blind) বট: স্ক্রিন না দেখেই জয়স্টিক গোলের দিকে টানে,
+           * মাঝে মাঝে শট/পাস মারে, আর মেনুতে Continue চাপে।
+           */
+          class BotService : AccessibilityService() {
+
+              companion object {
+                  @Volatile
+                  var instance: BotService? = null
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              @Volatile
+              var running = false
+                  private set
+              private var cycle = 0
+              private var overlay: View? = null
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              override fun onUnbind(intent: android.content.Intent?): Boolean {
+                  stopBot()
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              fun startBot() {
+                  if (running) return
+                  running = true
+                  cycle = 0
+                  showStopButton()
+                  runCycle()
+              }
+
+              fun stopBot() {
+                  running = false
+                  handler.removeCallbacksAndMessages(null)
+                  removeStopButton()
+              }
+
+              private fun screenSize(): Pair<Float, Float> {
+                  val dm = resources.displayMetrics
+                  val w = max(dm.widthPixels, dm.heightPixels).toFloat()
+                  val h = min(dm.widthPixels, dm.heightPixels).toFloat()
+                  return Pair(w, h)
+              }
+
+              private fun tapStroke(x: Float, y: Float, start: Long): StrokeDescription {
+                  val p = Path().apply { moveTo(x, y) }
+                  return StrokeDescription(p, start, 60L)
+              }
+
+              private fun runCycle() {
+                  if (!running) return
+                  cycle++
+                  val (w, h) = screenSize()
+
+                  val cx = Config.JOY_X * w
+                  val cy = Config.JOY_Y * h
+                  val r = Config.JOY_RADIUS * h
+
+                  // আক্রমণের দিক + একটু এদিক-ওদিক দুলুনি, যাতে ডিফেন্ডার পার হওয়া যায়
+                  val dx = Config.ATTACK_DX
+                  val dy = Config.ATTACK_DY
+                  val sway = Random.nextFloat() * 0.8f - 0.4f
+                  val tx = cx + r * (dx + (-dy) * sway)
+                  val ty = cy + r * (dy + dx * sway)
+
+                  val joy = Path().apply {
+                      moveTo(cx, cy)
+                      lineTo(tx, ty)
+                  }
+
+                  val builder = GestureDescription.Builder()
+                  builder.addStroke(StrokeDescription(joy, 0L, Config.CYCLE_MS))
+
+                  // মাঝপথে মাঝেমধ্যে পাস
+                  if (cycle % 3 == 0) {
+                      builder.addStroke(
+                          tapStroke(Config.PASS_X * w, Config.PASS_Y * h, Config.CYCLE_MS / 2)
+                      )
+                  }
+                  // শেষের দিকে শট
+                  builder.addStroke(
+                      tapStroke(Config.SHOOT_X * w, Config.SHOOT_Y * h, Config.CYCLE_MS - 300)
+                  )
+                  // মেনু পার হওয়ার জন্য Continue
+                  if (cycle % Config.CONTINUE_EVERY == 0) {
+                      builder.addStroke(
+                          tapStroke(Config.CONTINUE_X * w, Config.CONTINUE_Y * h, Config.CYCLE_MS - 100)
+                      )
+                  }
+
+                  val ok = dispatchGesture(
+                      builder.build(),
+                      object : GestureResultCallback() {
+                          override fun onCompleted(gestureDescription: GestureDescription?) {
+                              handler.postDelayed({ runCycle() }, 50)
+                          }
+
+                          override fun onCancelled(gestureDescription: GestureDescription?) {
+                              handler.postDelayed({ runCycle() }, 300)
+                          }
+                      },
+                      null
+                  )
+                  if (!ok) handler.postDelayed({ runCycle() }, 500)
+              }
+
+              // স্ক্রিনের উপরে ভাসমান STOP বাটন, যাতে খেলার মাঝেই বন্ধ করা যায়
+              private fun showStopButton() {
+                  if (overlay != null) return
+                  val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val btn = Button(this).apply {
+                      text = "STOP"
+                      setOnClickListener { stopBot() }
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL }
+                  wm.addView(btn, lp)
+                  overlay = btn
+              }
+
+              private fun removeStopButton() {
+                  val v = overlay ?: return
+                  try {
+                      (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(v)
+                  } catch (_: Exception) {
+                  }
+                  overlay = null
+              }
+          }
+          DLSBOTEOF
+          mkdir -p app/src/main/java/com/example/dlsbot
+          cat > app/src/main/java/com/example/dlsbot/Config.kt <<'DLSBOTEOF'
+          package com.example.dlsbot
+
+          /**
+           * সব পজিশন স্ক্রিনের ভগ্নাংশে (0.0 - 1.0), ল্যান্ডস্কেপ মোডের জন্য।
+           * x = বাম থেকে ডানে, y = উপর থেকে নিচে।
+           * আপনার ফোনে DLS26-এর বাটন যেখানে আছে সেই অনুযায়ী এগুলো বদলান।
+           */
+          object Config {
+              // আক্রমণের দিক: ডানে গোল হলে (1, 0); উপরে হলে (0, -1)
+              const val ATTACK_DX = 1f
+              const val ATTACK_DY = 0f
+
+              // বাম পাশের জয়স্টিকের কেন্দ্র
+              const val JOY_X = 0.14f
+              const val JOY_Y = 0.70f
+              // জয়স্টিক কতটুকু টানা হবে (স্ক্রিনের উচ্চতার ভগ্নাংশ)
+              const val JOY_RADIUS = 0.16f
+
+              // ডান পাশের বাটন
+              const val SHOOT_X = 0.88f
+              const val SHOOT_Y = 0.72f
+              const val PASS_X = 0.80f
+              const val PASS_Y = 0.84f
+              const val SPRINT_X = 0.93f
+              const val SPRINT_Y = 0.56f
+
+              // মেনুতে "Continue / Next" বাটন (সাধারণত নিচে ডানে)
+              const val CONTINUE_X = 0.90f
+              const val CONTINUE_Y = 0.90f
+
+              // প্রতি কত চক্র পরপর Continue ট্যাপ হবে
+              const val CONTINUE_EVERY = 6
+
+              // এক চক্রের জয়স্টিক টানার সময় (মিলিসেকেন্ড)
+              const val CYCLE_MS = 900L
+          }
+          DLSBOTEOF
+          mkdir -p app/src/main/java/com/example/dlsbot
+          cat > app/src/main/java/com/example/dlsbot/MainActivity.kt <<'DLSBOTEOF'
+          package com.example.dlsbot
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val pad = (24 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setPadding(pad, pad * 2, pad, pad)
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "DLS Bot"
+                      textSize = 28f
+                      typeface = Typeface.DEFAULT_BOLD
+                      gravity = Gravity.CENTER
+                  })
+
+                  status = TextView(this).apply {
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                      setPadding(0, pad, 0, pad)
+                  }
+                  root.addView(status)
+
+                  root.addView(Button(this).apply {
+                      text = "১. অ্যাক্সেসিবিলিটি সেটিংস খুলুন"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      }
+                  })
+
+                  root.addView(Button(this).apply {
+                      text = "২. বট চালু করুন"
+                      setOnClickListener {
+                          val svc = BotService.instance
+                          if (svc == null) {
+                              Toast.makeText(
+                                  this@MainActivity,
+                                  "আগে অ্যাক্সেসিবিলিটিতে DLS Bot চালু করুন",
+                                  Toast.LENGTH_LONG
+                              ).show()
+                          } else {
+                              svc.startBot()
+                              Toast.makeText(
+                                  this@MainActivity,
+                                  "বট চালু। এখন DLS26 খুলুন, ম্যাচ শুরু করুন।",
+                                  Toast.LENGTH_LONG
+                              ).show()
+                              moveTaskToBack(true)
+                          }
+                      }
+                  })
+
+                  root.addView(Button(this).apply {
+                      text = "বট বন্ধ করুন"
+                      setOnClickListener {
+                          BotService.instance?.stopBot()
+                          refresh()
+                      }
+                  })
+
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val svc = BotService.instance
+                  status.text = when {
+                      svc == null -> "সার্ভিস বন্ধ। অ্যাক্সেসিবিলিটি থেকে চালু করুন।"
+                      svc.running -> "বট চলছে"
+                      else -> "সার্ভিস প্রস্তুত, বট বন্ধ"
+                  }
+              }
+          }
+          DLSBOTEOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'DLSBOTEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="service_desc">DLS ম্যাচ অটো খেলার জন্য স্ক্রিনে ট্যাপ ও সোয়াইপ পাঠায়।</string>
+          </resources>
+          DLSBOTEOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'DLSBOTEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/service_desc"
+              android:notificationTimeout="100" />
+          DLSBOTEOF
+          cat > build.gradle.kts <<'DLSBOTEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          DLSBOTEOF
+          cat > gradle.properties <<'DLSBOTEOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          DLSBOTEOF
+          cat > settings.gradle.kts <<'DLSBOTEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "DLSBot"
+          include(":app")
+          DLSBOTEOF
+      - name: Build debug APK
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DLSBot-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
