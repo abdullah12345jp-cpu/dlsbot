@@ -1,0 +1,982 @@
+name: Build APK v2
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+      - name: Create project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'DLSBOTEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.dlsbot"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.dlsbot"
+                  minSdk = 30
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+          }
+          DLSBOTEOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'DLSBOTEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <application
+                  android:allowBackup="false"
+                  android:label="DLS Bot"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".BotService"
+                      android:exported="false"
+                      android:label="DLS Bot"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          DLSBOTEOF
+          mkdir -p app/src/main/java/com/example/dlsbot
+          cat > app/src/main/java/com/example/dlsbot/BotService.kt <<'DLSBOTEOF'
+          package com.example.dlsbot
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.accessibilityservice.GestureDescription.StrokeDescription
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Display
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.abs
+          import kotlin.math.hypot
+          import kotlin.math.max
+          import kotlin.math.min
+
+          /**
+           * স্ক্রিন দেখে খেলা বট:
+           *  - মিনিম্যাপ থেকে কোন দল কোন দিকে (হাফটাইমে দিক বদল নিজে ধরে)
+           *  - বল কার কাছে, কোথায়
+           *  - বল আমার হলে গোলের দিকে ড্রিবল, কাছে গেলে শট
+           *  - বল প্রতিপক্ষের হলে বলের দিকে ছুটে ট্যাকল
+           *  - মেনু/রিপ্লে এলে Resume/Continue চাপা
+           */
+          class BotService : AccessibilityService() {
+
+              companion object {
+                  @Volatile
+                  var instance: BotService? = null
+              }
+
+              private class Tap(val x: Float, val y: Float, val delay: Long)
+
+              private class Plan(
+                  val stick: Boolean,
+                  val dx: Float,
+                  val dy: Float,
+                  val taps: List<Tap>,
+                  val delayNext: Long
+              )
+
+              private val handler = Handler(Looper.getMainLooper())
+
+              @Volatile
+              var running = false
+                  private set
+
+              @Volatile
+              var debug: String = ""
+                  private set
+
+              private var cycle = 0
+              private var overlay: View? = null
+              private var debugView: TextView? = null
+
+              // টানা ধরে রাখা জয়স্টিক টাচ
+              private var joyStroke: StrokeDescription? = null
+              private var joyX = 0f
+              private var joyY = 0f
+
+              // শেখা তথ্য
+              private val myVotes = IntArray(12)
+              private val sideHist = ArrayList<Int>()
+              private var attackSign = 1
+              private var lastBallU = -1f
+              private var stuck = 0
+              private var menuTick = 0
+              private var failStreak = 0
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              override fun onUnbind(intent: android.content.Intent?): Boolean {
+                  stopBot()
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              fun startBot() {
+                  if (running) return
+                  running = true
+                  cycle = 0
+                  java.util.Arrays.fill(myVotes, 0)
+                  sideHist.clear()
+                  attackSign = 1
+                  lastBallU = -1f
+                  stuck = 0
+                  menuTick = 0
+                  failStreak = 0
+                  joyStroke = null
+                  showOverlay()
+                  loop()
+              }
+
+              fun stopBot() {
+                  running = false
+                  handler.removeCallbacksAndMessages(null)
+                  releaseStick()
+                  removeOverlay()
+              }
+
+              private fun dims(): Pair<Float, Float> {
+                  val dm = resources.displayMetrics
+                  val w = max(dm.widthPixels, dm.heightPixels).toFloat()
+                  val h = min(dm.widthPixels, dm.heightPixels).toFloat()
+                  return Pair(w, h)
+              }
+
+              private fun releaseStick() {
+                  val s = joyStroke ?: return
+                  joyStroke = null
+                  try {
+                      val p = Path().apply {
+                          moveTo(joyX, joyY)
+                          lineTo(joyX + 1f, joyY)
+                      }
+                      val end = s.continueStroke(p, 0L, 30L, false)
+                      dispatchGesture(GestureDescription.Builder().addStroke(end).build(), null, null)
+                  } catch (_: Exception) {
+                  }
+              }
+
+              // ---------------------------------------------------------------- মূল লুপ
+
+              private fun loop() {
+                  if (!running) return
+                  cycle++
+                  try {
+                      takeScreenshot(
+                          Display.DEFAULT_DISPLAY,
+                          mainExecutor,
+                          object : AccessibilityService.TakeScreenshotCallback {
+                              override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                                  var info: FrameInfo? = null
+                                  try {
+                                      val hw = result.hardwareBuffer
+                                      val bmp = Bitmap.wrapHardwareBuffer(hw, result.colorSpace)
+                                      val soft = bmp?.copy(Bitmap.Config.ARGB_8888, false)
+                                      hw.close()
+                                      if (soft != null) {
+                                          info = Vision.analyze(soft)
+                                          soft.recycle()
+                                      }
+                                  } catch (e: Exception) {
+                                      setDebug("বিশ্লেষণে ভুল: " + e.javaClass.simpleName)
+                                  }
+                                  act(info)
+                              }
+
+                              override fun onFailure(errorCode: Int) {
+                                  setDebug("স্ক্রিনশট ব্যর্থ ($errorCode)")
+                                  act(null)
+                              }
+                          }
+                      )
+                  } catch (e: Exception) {
+                      setDebug("স্ক্রিনশট চালু হয়নি")
+                      act(null)
+                  }
+              }
+
+              private fun act(info: FrameInfo?) {
+                  if (!running) return
+                  val (w, h) = dims()
+                  val plan = decide(info, w, h)
+                  dispatch(plan, w, h)
+              }
+
+              // ---------------------------------------------------------------- সিদ্ধান্ত
+
+              private fun myBin(): Int {
+                  var best = -1
+                  var bv = 1
+                  for (b in 0 until 12) {
+                      if (myVotes[b] > bv) {
+                          bv = myVotes[b]
+                          best = b
+                      }
+                  }
+                  return best
+              }
+
+              private fun stableLeft(): Int {
+                  if (sideHist.size < 2) return -1
+                  val c = IntArray(12)
+                  for (v in sideHist) c[v]++
+                  var best = -1
+                  for (b in 0 until 12) {
+                      if (c[b] > 0 && (best == -1 || c[b] > c[best])) best = b
+                  }
+                  return if (best >= 0 && c[best] * 2 > sideHist.size) best else -1
+              }
+
+              private fun learn(info: FrameInfo) {
+                  if (info.pinX >= 0f && info.shirtBin >= 0) {
+                      var best = -1
+                      var bd = 99
+                      for (tb in info.teamBins) {
+                          val d = Vision.circDist(tb, info.shirtBin)
+                          if (d < bd) {
+                              bd = d
+                              best = tb
+                          }
+                      }
+                      if (best >= 0 && bd <= 2) myVotes[best]++
+                  }
+                  if (info.leftBin >= 0 && info.sideMargin >= 0.15f) {
+                      sideHist.add(info.leftBin)
+                      if (sideHist.size > 5) sideHist.removeAt(0)
+                  }
+                  val my = myBin()
+                  val left = stableLeft()
+                  if (my >= 0 && left >= 0) attackSign = if (my == left) 1 else -1
+              }
+
+              private fun decide(info: FrameInfo?, w: Float, h: Float): Plan {
+                  val aTap = Tap(Config.A_X, Config.A_Y, 120)
+                  val bTap = Tap(Config.B_X, Config.B_Y, 120)
+
+                  if (info == null) {
+                      failStreak++
+                      // স্ক্রিন পড়া না গেলে অন্ধভাবে আক্রমণের দিকে এগোবে
+                      val taps = if (cycle % 6 == 0) listOf(bTap) else emptyList()
+                      return Plan(true, attackSign.toFloat(), if (cycle % 2 == 0) 0.3f else -0.3f, taps, 0L)
+                  }
+                  failStreak = 0
+
+                  if (!info.inPlay) {
+                      menuTick++
+                      stuck = 0
+                      lastBallU = -1f
+                      val t = if (menuTick % 2 == 1) {
+                          Tap(Config.RESUME_X, Config.RESUME_Y, 20)
+                      } else {
+                          Tap(Config.CONTINUE_X, Config.CONTINUE_Y, 20)
+                      }
+                      setDebug("মেনু/রিপ্লে: Resume/Continue চাপছি")
+                      return Plan(false, 0f, 0f, listOf(t), 900L)
+                  }
+                  menuTick = 0
+                  learn(info)
+
+                  val sign = attackSign
+                  val my = myBin()
+                  val p = if (info.ballU >= 0f) {
+                      if (sign > 0) info.ballU else 1f - info.ballU
+                  } else 0.5f
+                  val poss = when {
+                      info.ballBin < 0 || my < 0 -> 0
+                      info.ballBin == my -> 1
+                      else -> 2
+                  }
+
+                  if (info.ballU >= 0f && lastBallU >= 0f && abs(info.ballU - lastBallU) < 0.012f) stuck++ else stuck = 0
+                  lastBallU = info.ballU
+
+                  val taps = ArrayList<Tap>()
+                  var dx: Float
+                  var dy: Float
+                  val what: String
+
+                  if (poss != 2) {
+                      // ---------- আক্রমণ: বল আমার (বা অজানা) ----------
+                      dx = sign.toFloat()
+                      dy = if (info.ballV >= 0f && p > 0.55f) {
+                          // গোলের কাছে গেলে পিচের মাঝের দিকে ঘুরে যাও
+                          max(-0.6f, min(0.6f, (0.5f - info.ballV) * 1.4f))
+                      } else {
+                          if (cycle % 2 == 0) 0.25f else -0.25f
+                      }
+                      if (p >= Config.SHOOT_FROM) {
+                          taps.add(aTap)
+                          what = "শট"
+                      } else if (stuck >= 3 || cycle % 7 == 0) {
+                          taps.add(bTap)
+                          what = "পাস"
+                      } else {
+                          what = "ড্রিবল"
+                      }
+                  } else {
+                      // ---------- ডিফেন্স: বল প্রতিপক্ষের ----------
+                      val sc = info.screenH / 1080f
+                      if (info.pinX >= 0f) {
+                          val vx = info.screenW / 2f - info.pinX
+                          val vy = 0.405f * info.screenH - info.pinFeetY
+                          val dist = hypot(vx, vy)
+                          if (dist < 110f * sc) {
+                              dx = vx / max(dist, 1f) * 0.3f
+                              dy = vy / max(dist, 1f) * 0.3f
+                              taps.add(bTap)
+                              what = "ট্যাকল"
+                          } else {
+                              dx = vx / dist
+                              dy = vy / dist
+                              if (dist < 220f * sc) taps.add(bTap)
+                              what = "বলের দিকে"
+                          }
+                      } else {
+                          dx = -sign.toFloat()
+                          dy = 0f
+                          what = "পিছনে ফেরা"
+                      }
+                  }
+
+                  val dirTxt = if (sign > 0) "ডানে" else "বামে"
+                  val possTxt = when (poss) {
+                      1 -> "আমার"
+                      2 -> "ওদের"
+                      else -> "?"
+                  }
+                  setDebug("আক্রমণ:$dirTxt বল:$possTxt ${(p * 100).toInt()}% → $what")
+                  return Plan(true, dx, dy, taps, 0L)
+              }
+
+              // ---------------------------------------------------------------- জেসচার
+
+              private fun dispatch(plan: Plan, w: Float, h: Float) {
+                  val b = GestureDescription.Builder()
+
+                  if (plan.stick) {
+                      val cx = Config.JOY_X * w
+                      val cy = Config.JOY_Y * h
+                      val r = Config.JOY_R * h
+                      var dx = plan.dx
+                      var dy = plan.dy
+                      val len = hypot(dx, dy)
+                      if (len > 1f) {
+                          dx /= len
+                          dy /= len
+                      }
+                      val tx = cx + dx * r
+                      val ty = cy + dy * r
+                      val path = Path()
+                      val prev = joyStroke
+                      val stroke: StrokeDescription
+                      if (prev == null) {
+                          path.moveTo(cx, cy)
+                          path.lineTo(tx, ty)
+                          stroke = StrokeDescription(path, 0L, Config.CYCLE_MS, true)
+                      } else {
+                          path.moveTo(joyX, joyY)
+                          val ex = if (abs(tx - joyX) < 1f && abs(ty - joyY) < 1f) tx + 1f else tx
+                          path.lineTo(ex, ty)
+                          stroke = prev.continueStroke(path, 0L, Config.CYCLE_MS, true)
+                      }
+                      b.addStroke(stroke)
+                      joyStroke = stroke
+                      joyX = tx
+                      joyY = ty
+                  } else {
+                      val prev = joyStroke
+                      if (prev != null) {
+                          val p = Path().apply {
+                              moveTo(joyX, joyY)
+                              lineTo(joyX + 1f, joyY)
+                          }
+                          b.addStroke(prev.continueStroke(p, 0L, 40L, false))
+                          joyStroke = null
+                      }
+                  }
+
+                  for (t in plan.taps) {
+                      val p = Path().apply { moveTo(t.x * w, t.y * h) }
+                      b.addStroke(StrokeDescription(p, t.delay, 50L))
+                  }
+
+                  val ok = try {
+                      dispatchGesture(
+                          b.build(),
+                          object : GestureResultCallback() {
+                              override fun onCompleted(gestureDescription: GestureDescription?) {
+                                  handler.postDelayed({ loop() }, plan.delayNext)
+                              }
+
+                              override fun onCancelled(gestureDescription: GestureDescription?) {
+                                  joyStroke = null
+                                  handler.postDelayed({ loop() }, 300)
+                              }
+                          },
+                          null
+                      )
+                  } catch (e: Exception) {
+                      false
+                  }
+                  if (!ok) {
+                      joyStroke = null
+                      handler.postDelayed({ loop() }, 500)
+                  }
+              }
+
+              // ---------------------------------------------------------------- ভাসমান বাটন
+
+              private fun setDebug(s: String) {
+                  debug = s
+                  handler.post { debugView?.text = s }
+              }
+
+              private fun showOverlay() {
+                  if (overlay != null) return
+                  val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                  }
+                  val btn = Button(this).apply {
+                      text = "STOP"
+                      setOnClickListener { stopBot() }
+                  }
+                  val tv = TextView(this).apply {
+                      textSize = 11f
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(0x99000000.toInt())
+                      setPadding(12, 4, 12, 4)
+                      text = "শুরু হচ্ছে..."
+                  }
+                  box.addView(btn)
+                  box.addView(tv)
+                  debugView = tv
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL }
+                  wm.addView(box, lp)
+                  overlay = box
+              }
+
+              private fun removeOverlay() {
+                  val v = overlay ?: return
+                  try {
+                      (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(v)
+                  } catch (_: Exception) {
+                  }
+                  overlay = null
+                  debugView = null
+              }
+          }
+          DLSBOTEOF
+          mkdir -p app/src/main/java/com/example/dlsbot
+          cat > app/src/main/java/com/example/dlsbot/Config.kt <<'DLSBOTEOF'
+          package com.example.dlsbot
+
+          /**
+           * সব পজিশন স্ক্রিনের ভগ্নাংশে (0.0 - 1.0), ল্যান্ডস্কেপ মোডে।
+           * মান নেওয়া হয়েছে আপনার পাঠানো আসল স্ক্রিনশট (2400x1080) থেকে।
+           */
+          object Config {
+              // বাম পাশের জয়স্টিকের কেন্দ্র ও টানার দূরত্ব (স্ক্রিনের উচ্চতার ভগ্নাংশ)
+              const val JOY_X = 0.186f
+              const val JOY_Y = 0.699f
+              const val JOY_R = 0.15f
+
+              // A = Hard Kick (শট), B = Low Kick (পাস/ট্যাকল), C = Lofted Kick
+              const val A_X = 0.924f
+              const val A_Y = 0.843f
+              const val B_X = 0.795f
+              const val B_Y = 0.843f
+              const val C_X = 0.924f
+              const val C_Y = 0.556f
+
+              // পজ মেনুর RESUME বাটন, এবং অন্য মেনুর Continue (আন্দাজ)
+              const val RESUME_X = 0.749f
+              const val RESUME_Y = 0.836f
+              const val CONTINUE_X = 0.880f
+              const val CONTINUE_Y = 0.900f
+
+              // প্রতি চক্রের সময় (মিলিসেকেন্ড)
+              const val CYCLE_MS = 600L
+
+              // গোলের কত কাছে গেলে শট নেবে (0 = নিজের গোল, 1 = প্রতিপক্ষের গোল)
+              const val SHOOT_FROM = 0.70f
+          }
+          DLSBOTEOF
+          mkdir -p app/src/main/java/com/example/dlsbot
+          cat > app/src/main/java/com/example/dlsbot/MainActivity.kt <<'DLSBOTEOF'
+          package com.example.dlsbot
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val pad = (24 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setPadding(pad, pad * 2, pad, pad)
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "DLS Bot"
+                      textSize = 28f
+                      typeface = Typeface.DEFAULT_BOLD
+                      gravity = Gravity.CENTER
+                  })
+
+                  status = TextView(this).apply {
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                      setPadding(0, pad, 0, pad)
+                  }
+                  root.addView(status)
+
+                  root.addView(Button(this).apply {
+                      text = "১. অ্যাক্সেসিবিলিটি সেটিংস খুলুন"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      }
+                  })
+
+                  root.addView(Button(this).apply {
+                      text = "২. বট চালু করুন"
+                      setOnClickListener {
+                          val svc = BotService.instance
+                          if (svc == null) {
+                              Toast.makeText(
+                                  this@MainActivity,
+                                  "আগে অ্যাক্সেসিবিলিটিতে DLS Bot চালু করুন",
+                                  Toast.LENGTH_LONG
+                              ).show()
+                          } else {
+                              svc.startBot()
+                              Toast.makeText(
+                                  this@MainActivity,
+                                  "বট চালু। এখন DLS26 খুলুন, ম্যাচ শুরু করুন।",
+                                  Toast.LENGTH_LONG
+                              ).show()
+                              moveTaskToBack(true)
+                          }
+                      }
+                  })
+
+                  root.addView(Button(this).apply {
+                      text = "বট বন্ধ করুন"
+                      setOnClickListener {
+                          BotService.instance?.stopBot()
+                          refresh()
+                      }
+                  })
+
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val svc = BotService.instance
+                  status.text = when {
+                      svc == null -> "সার্ভিস বন্ধ। অ্যাক্সেসিবিলিটি থেকে চালু করুন।"
+                      svc.running -> "বট চলছে: " + svc.debug
+                      else -> "সার্ভিস প্রস্তুত, বট বন্ধ"
+                  }
+              }
+          }
+          DLSBOTEOF
+          mkdir -p app/src/main/java/com/example/dlsbot
+          cat > app/src/main/java/com/example/dlsbot/Vision.kt <<'DLSBOTEOF'
+          package com.example.dlsbot
+
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import kotlin.math.abs
+          import kotlin.math.max
+          import kotlin.math.min
+
+          /** একটা স্ক্রিনশট থেকে যা বোঝা গেল। */
+          class FrameInfo(
+              val inPlay: Boolean,
+              val teamBins: IntArray,
+              val leftBin: Int,
+              val sideMargin: Float,
+              val ballU: Float,
+              val ballV: Float,
+              val ballBin: Int,
+              val pinX: Float,
+              val pinFeetY: Float,
+              val shirtBin: Int,
+              val screenW: Int,
+              val screenH: Int
+          )
+
+          /**
+           * মিনিম্যাপ (নিচে মাঝখানে) থেকে দুই দলের রং, কে কোন দিকে, বল কোথায় ও কার কাছে তা বের করে।
+           * সবুজ পিন (নিয়ন্ত্রিত খেলোয়াড়ের মাথার ওপর) থেকে নিজের দলের জার্সির রং চেনে।
+           */
+          object Vision {
+              private const val MM_X0 = 0.456f
+              private const val MM_X1 = 0.577f
+              private const val MM_Y0 = 0.755f
+              private const val MM_Y1 = 0.933f
+
+              private fun bigDist(a: Int, b: Int): Int {
+                  val d = abs(a - b)
+                  return min(d, 12 - d)
+              }
+
+              fun circDist(a: Int, b: Int): Int = bigDist(a, b)
+
+              private fun hueBin(hue: Float): Int = Math.round(hue / 30f) % 12
+
+              private fun percentile(hist: IntArray, n: Int, p: Float): Float {
+                  if (n <= 0) return 0f
+                  val target = n * p
+                  var cum = 0
+                  for (i in hist.indices) {
+                      cum += hist[i]
+                      if (cum >= target) return i.toFloat() / hist.size
+                  }
+                  return 1f
+              }
+
+              private fun none(w: Int, h: Int) = FrameInfo(
+                  false, IntArray(0), -1, 0f, -1f, -1f, -1, -1f, -1f, -1, w, h
+              )
+
+              fun analyze(bmp: Bitmap): FrameInfo {
+                  val bw = bmp.width
+                  val bh = bmp.height
+                  if (bh > bw) return none(bw, bh)
+                  val sc = bh / 1080f
+
+                  // ---------- মিনিম্যাপ ----------
+                  val x0 = (MM_X0 * bw).toInt()
+                  val x1 = (MM_X1 * bw).toInt()
+                  val y0 = (MM_Y0 * bh).toInt()
+                  val y1 = (MM_Y1 * bh).toInt()
+                  val w = x1 - x0
+                  val h = y1 - y0
+                  if (w <= 10 || h <= 10) return none(bw, bh)
+                  val px = IntArray(w * h)
+                  bmp.getPixels(px, 0, w, x0, y0, w, h)
+
+                  val hsv = FloatArray(3)
+                  val cnt = IntArray(12)
+                  val xHist = Array(12) { IntArray(w) }
+                  val binOf = IntArray(w * h) { -1 }
+                  var total = 0
+                  var blackN = 0
+                  var bsx = 0L
+                  var bsy = 0L
+                  var bminx = w
+                  var bmaxx = -1
+                  var bminy = h
+                  var bmaxy = -1
+
+                  for (i in 0 until w * h) {
+                      Color.colorToHSV(px[i], hsv)
+                      val hue = hsv[0]
+                      val s = hsv[1]
+                      val v = hsv[2]
+                      val x = i % w
+                      val y = i / w
+                      if (v < 0.2f) {
+                          blackN++
+                          bsx += x
+                          bsy += y
+                          if (x < bminx) bminx = x
+                          if (x > bmaxx) bmaxx = x
+                          if (y < bminy) bminy = y
+                          if (y > bmaxy) bmaxy = y
+                      } else if (s > 0.5f && v > 0.5f && !(hue > 70f && hue < 165f)) {
+                          val b = hueBin(hue)
+                          binOf[i] = b
+                          cnt[b]++
+                          xHist[b][x]++
+                          total++
+                      }
+                  }
+
+                  var b1 = -1
+                  var b2 = -1
+                  for (b in 0 until 12) {
+                      if (cnt[b] == 0) continue
+                      if (b1 == -1 || cnt[b] > cnt[b1]) {
+                          b2 = b1
+                          b1 = b
+                      } else if (b2 == -1 || cnt[b] > cnt[b2]) {
+                          b2 = b
+                      }
+                  }
+
+                  val inPlay = b1 >= 0 && cnt[b1] >= 400 && total in 500..6000
+                  if (!inPlay) return none(bw, bh)
+
+                  val teamBins: IntArray
+                  var leftBin = -1
+                  var margin = 0f
+                  if (b2 >= 0 && cnt[b2] >= 300) {
+                      teamBins = intArrayOf(b1, b2)
+                      val l1 = percentile(xHist[b1], cnt[b1], 0.02f)
+                      val r1 = percentile(xHist[b1], cnt[b1], 0.98f)
+                      val l2 = percentile(xHist[b2], cnt[b2], 0.02f)
+                      val r2 = percentile(xHist[b2], cnt[b2], 0.98f)
+                      val d = (l2 - l1) + (r2 - r1)
+                      leftBin = if (d > 0f) b1 else b2
+                      margin = abs(d)
+                  } else {
+                      teamBins = intArrayOf(b1)
+                  }
+
+                  // বল: মিনিম্যাপে ছোট কালো গোল আইকন
+                  var ballU = -1f
+                  var ballV = -1f
+                  var ballBin = -1
+                  if (blackN in 15..200 && (bmaxx - bminx) <= 36 && (bmaxy - bminy) <= 36) {
+                      val bx = bsx.toFloat() / blackN
+                      val by = bsy.toFloat() / blackN
+                      ballU = ((bx / w) - 0.015f) / 0.955f
+                      ballV = ((by / h) - 0.03f) / 0.95f
+                      ballU = max(0f, min(1f, ballU))
+                      ballV = max(0f, min(1f, ballV))
+                      // বলের কাছের জার্সির রং = কার কাছে বল
+                      val votes = IntArray(12)
+                      val r2 = 16 * 16
+                      for (yy in max(0, by.toInt() - 16)..min(h - 1, by.toInt() + 16)) {
+                          for (xx in max(0, bx.toInt() - 16)..min(w - 1, bx.toInt() + 16)) {
+                              val dx = xx - bx
+                              val dy = yy - by
+                              if (dx * dx + dy * dy <= r2) {
+                                  val b = binOf[yy * w + xx]
+                                  if (b >= 0) votes[b]++
+                              }
+                          }
+                      }
+                      var best = -1
+                      var bestV = 14
+                      for (tb in teamBins) {
+                          if (votes[tb] > bestV) {
+                              bestV = votes[tb]
+                              best = tb
+                          }
+                      }
+                      ballBin = best
+                  }
+
+                  // ---------- সবুজ পিন ও জার্সির রং ----------
+                  val rx0 = (0.12f * bw).toInt()
+                  val rx1 = (0.74f * bw).toInt()
+                  val ry0 = (0.15f * bh).toInt()
+                  val ry1 = (0.75f * bh).toInt()
+                  val rw = rx1 - rx0
+                  val rh = ry1 - ry0
+                  val big = IntArray(rw * rh)
+                  bmp.getPixels(big, 0, rw, rx0, ry0, rw, rh)
+                  var pinN = 0
+                  var psx = 0L
+                  var pmaxy = -1
+                  for (i in 0 until rw * rh) {
+                      val c = big[i]
+                      val r = (c shr 16) and 0xFF
+                      val g = (c shr 8) and 0xFF
+                      val b = c and 0xFF
+                      if (g > 180 && r < 90 && b in 71..174 && g - r > 120) {
+                          pinN++
+                          psx += i % rw
+                          val y = i / rw
+                          if (y > pmaxy) pmaxy = y
+                      }
+                  }
+                  var pinX = -1f
+                  var pinFeet = -1f
+                  var shirtBin = -1
+                  if (pinN in 100..3000) {
+                      val cx = (psx.toFloat() / pinN + rx0).toInt()
+                      val bottom = pmaxy + ry0
+                      pinX = cx.toFloat()
+                      pinFeet = bottom + 112f * sc
+
+                      val sx0 = max(0, cx - (22 * sc).toInt())
+                      val sx1 = min(bw - 1, cx + (22 * sc).toInt())
+                      val sy0 = max(0, bottom + (40 * sc).toInt())
+                      val sy1 = min(bh - 1, bottom + (80 * sc).toInt())
+                      val sw = sx1 - sx0
+                      val sh = sy1 - sy0
+                      if (sw > 4 && sh > 4) {
+                          val sp = IntArray(sw * sh)
+                          bmp.getPixels(sp, 0, sw, sx0, sy0, sw, sh)
+                          val sv = IntArray(12)
+                          for (c in sp) {
+                              Color.colorToHSV(c, hsv)
+                              val hue = hsv[0]
+                              if (hsv[1] > 0.5f && hsv[2] > 0.43f && !(hue > 70f && hue < 165f)) {
+                                  sv[hueBin(hue)]++
+                              }
+                          }
+                          var bi = -1
+                          var bn = 100
+                          for (b in 0 until 12) {
+                              if (sv[b] > bn) {
+                                  bn = sv[b]
+                                  bi = b
+                              }
+                          }
+                          shirtBin = bi
+                      }
+                  }
+
+                  return FrameInfo(
+                      true, teamBins, leftBin, margin, ballU, ballV, ballBin,
+                      pinX, pinFeet, shirtBin, bw, bh
+                  )
+              }
+          }
+          DLSBOTEOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'DLSBOTEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="service_desc">DLS ম্যাচ অটো খেলার জন্য স্ক্রিনে ট্যাপ ও সোয়াইপ পাঠায়।</string>
+          </resources>
+          DLSBOTEOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'DLSBOTEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:canTakeScreenshot="true"
+              android:description="@string/service_desc"
+              android:notificationTimeout="100" />
+          DLSBOTEOF
+          cat > build.gradle.kts <<'DLSBOTEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          DLSBOTEOF
+          cat > gradle.properties <<'DLSBOTEOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          DLSBOTEOF
+          cat > settings.gradle.kts <<'DLSBOTEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "DLSBot"
+          include(":app")
+          DLSBOTEOF
+      - name: Build debug APK
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DLSBot-v2-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
